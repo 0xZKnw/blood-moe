@@ -1,0 +1,530 @@
+namespace moe
+
+priv fn near(got: f32, want: f64, tol: f64) -> bool {
+    (got.to_f64() - want).abs() <= tol
+}
+
+priv fn pattern(i: u64, mul: u64, add: u64) -> f32 {
+    let n = (i * mul + add) % 103
+    ((n.to_f64() / 51.5 - 1.0) * 2.0).to_f32()
+}
+
+priv fn ref_route(logits: [f32], tokens: u64, experts: u64, top_k: u64) -> Routing {
+    let indices: Vec<u64> = std.Vec.filled<u64>(tokens * top_k, 0)
+    let weights: Vec<f32> = std.Vec.filled<f32>(tokens * top_k, 0.0)
+    for t in 0..tokens {
+        let base = t * experts
+        let selected: Vec<f64> = std.Vec.filled<f64>(top_k, 0.0)
+        for e in 0..experts {
+            let rank: u64 = 0
+            for other in 0..experts {
+                let a = logits[base + e]
+                let b = logits[base + other]
+                if b > a || (b == a && other < e) {
+                    rank = rank + 1
+                }
+            }
+            if rank < top_k {
+                indices[t * top_k + rank] = e
+                selected[rank] = logits[base + e].to_f64()
+            }
+        }
+        let max_logit = selected[0]
+        for k in 1..top_k {
+            if selected[k] > max_logit {
+                max_logit = selected[k]
+            }
+        }
+        let exps: Vec<f64> = std.Vec.filled<f64>(top_k, 0.0)
+        let denom: f64 = 0.0
+        for k in 0..top_k {
+            let w = (selected[k] - max_logit).exp()
+            exps[k] = w
+            denom = denom + w
+        }
+        for k in 0..top_k {
+            weights[t * top_k + k] = (exps[k] / denom).to_f32()
+        }
+    }
+    Routing {
+        indices: indices,
+        weights: weights,
+    }
+}
+
+priv fn expert_value(expert: u64, x: f32, d: u64) -> f64 {
+    (expert + 1).to_f64() * x.to_f64() + expert.to_f64() * 0.5 + d.to_f64()
+}
+
+priv fn ref_pipeline(
+    logits: [f32],
+    x: [f32],
+    tokens: u64,
+    experts: u64,
+    top_k: u64,
+    dim: u64,
+    shared: [f32],
+    shared_weight: f32,
+) -> Vec<f32> {
+    let route = ref_route(logits, tokens, experts, top_k)
+    let has_shared = shared.len() > 0
+    let out: Vec<f32> = std.Vec.with_capacity<f32>(tokens * dim)
+    for t in 0..tokens {
+        for d in 0..dim {
+            let acc: f64 = 0.0
+            for k in 0..top_k {
+                let expert = route.indices[t * top_k + k]
+                let weight = route.weights[t * top_k + k].to_f64()
+                acc = acc + weight * expert_value(expert, x[t * dim + d], d)
+            }
+            if has_shared {
+                acc = acc + shared_weight.to_f64() * shared[t * dim + d].to_f64()
+            }
+            out.push(acc.to_f32())
+        }
+    }
+    out
+}
+
+priv fn mk_grouping(
+    tokens: u64,
+    experts: u64,
+    top_k: u64,
+    offsets: [u64],
+    token_indices: [u64],
+    slot_indices: [u64],
+) -> Grouping {
+    let o: Vec<u64> = []
+    for v in offsets {
+        o.push(v)
+    }
+    let ti: Vec<u64> = []
+    for v in token_indices {
+        ti.push(v)
+    }
+    let si: Vec<u64> = []
+    for v in slot_indices {
+        si.push(v)
+    }
+    Grouping {
+        tokens: tokens,
+        experts: experts,
+        top_k: top_k,
+        offsets: o,
+        token_indices: ti,
+        slot_indices: si,
+    }
+}
+
+priv fn route_fails(logits: [f32], tokens: u64, experts: u64, top_k: u64) -> bool {
+    try {
+        let route = top_k_route(logits, tokens, experts, top_k)?
+        route.indices.len() == 0 && route.weights.len() == 0
+    } catch {
+        Error { message } => message.len() > 0
+    }
+}
+
+priv fn group_fails(indices: [u64], tokens: u64, experts: u64, top_k: u64) -> bool {
+    try {
+        let grouping = group_indices(indices, tokens, experts, top_k)?
+        grouping.offsets.len() == 0
+    } catch {
+        Error { message } => message.len() > 0
+    }
+}
+
+priv fn gather_fails(x: [f32], grouping: Grouping, dim: u64) -> bool {
+    try {
+        let out = gather_grouped(x, grouping, dim)?
+        out.len() == 0
+    } catch {
+        Error { message } => message.len() > 0
+    }
+}
+
+priv fn scatter_fails(
+    grouped_outputs: [f32],
+    grouping: Grouping,
+    weights: [f32],
+    dim: u64,
+) -> bool {
+    try {
+        let out = scatter_weighted(grouped_outputs, grouping, weights, dim)?
+        out.len() == 0
+    } catch {
+        Error { message } => message.len() > 0
+    }
+}
+
+priv fn aggregate_fails(
+    grouped_outputs: [f32],
+    grouping: Grouping,
+    weights: [f32],
+    dim: u64,
+    shared: [f32],
+    shared_weight: f32,
+) -> bool {
+    try {
+        let out = aggregate(grouped_outputs, grouping, weights, dim, shared, shared_weight)?
+        out.len() == 0
+    } catch {
+        Error { message } => message.len() > 0
+    }
+}
+
+priv fn routes_match_reference(tokens: u64, experts: u64, top_k: u64) -> bool fails { Error } {
+    let logits: Vec<f32> = []
+    for i in 0..(tokens * experts) {
+        logits.push(pattern(i, 29, 7))
+    }
+    let got = top_k_route(logits, tokens, experts, top_k)?
+    let want = ref_route(logits, tokens, experts, top_k)
+    if got.indices.len() != want.indices.len() || got.weights.len() != want.weights.len() {
+        return false
+    }
+    for i in 0..got.indices.len() {
+        if got.indices[i] != want.indices[i] {
+            return false
+        }
+        if !near(got.weights[i], want.weights[i].to_f64(), 1.0e-6) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pipeline_matches_reference(
+    tokens: u64,
+    experts: u64,
+    top_k: u64,
+    dim: u64,
+    use_shared: bool,
+) -> bool fails { Error } {
+    let logits: Vec<f32> = []
+    for i in 0..(tokens * experts) {
+        logits.push(pattern(i, 31, 7))
+    }
+    let x: Vec<f32> = []
+    for i in 0..(tokens * dim) {
+        x.push(pattern(i, 43, 5))
+    }
+    let shared: Vec<f32> = []
+    let shared_weight: f32 = 0.0
+    if use_shared {
+        for i in 0..(tokens * dim) {
+            shared.push(pattern(i, 59, 11))
+        }
+        shared_weight = 0.35
+    }
+
+    let route = top_k_route(logits, tokens, experts, top_k)?
+    let grouping = group_indices(route.indices, tokens, experts, top_k)?
+    let gathered = gather_grouped(x, grouping, dim)?
+    if gathered.len() != tokens * top_k * dim {
+        return false
+    }
+    let grouped_outputs: Vec<f32> = std.Vec.filled<f32>(tokens * top_k * dim, 0.0)
+    for e in 0..experts {
+        let start = grouping.offsets[e]
+        let end = grouping.offsets[e + 1]
+        for p in start..end {
+            for d in 0..dim {
+                let value = expert_value(e, gathered[p * dim + d], d)
+                grouped_outputs[p * dim + d] = value.to_f32()
+            }
+        }
+    }
+    let got = aggregate(grouped_outputs, grouping, route.weights, dim, shared, shared_weight)?
+    let want = ref_pipeline(logits, x, tokens, experts, top_k, dim, shared, shared_weight)
+    if got.len() != want.len() {
+        return false
+    }
+    for i in 0..got.len() {
+        if !near(got[i], want[i].to_f64(), 2.0e-5) {
+            return false
+        }
+    }
+    true
+}
+
+test "top_k_route matches hand-computed logits with tie-breaking and softmax" {
+    let logits: [f32] = [
+        1.0, 3.0, 2.0, 3.0,
+        0.0, -1.0, 2.0, 1.0,
+    ]
+    let route = top_k_route(logits, 2, 4, 2)?
+    assert route.indices.len() == 4
+    assert route.weights.len() == 4
+    assert route.indices[0] == 1 && route.indices[1] == 3
+    assert route.indices[2] == 2 && route.indices[3] == 3
+    assert near(route.weights[0], 0.5, 1.0e-7)
+    assert near(route.weights[1], 0.5, 1.0e-7)
+    assert near(route.weights[2], 0.7310585786300049, 1.0e-6)
+    assert near(route.weights[3], 0.2689414213699951, 1.0e-6)
+}
+
+test "top_k_route uses stable softmax for extreme and tied logits" {
+    let huge_equal = top_k_route([3.0e38, 3.0e38, -3.0e38], 1, 3, 2)?
+    assert huge_equal.indices[0] == 0 && huge_equal.indices[1] == 1
+    assert near(huge_equal.weights[0], 0.5, 1.0e-7)
+    assert near(huge_equal.weights[1], 0.5, 1.0e-7)
+
+    let spread = top_k_route([-3.0e38, 0.0, 3.0e38], 1, 3, 3)?
+    assert spread.indices[0] == 2 && spread.indices[1] == 1 && spread.indices[2] == 0
+    assert near(spread.weights[0], 1.0, 1.0e-7)
+    assert near(spread.weights[1], 0.0, 1.0e-7)
+    assert near(spread.weights[2], 0.0, 1.0e-7)
+
+    let tied = top_k_route([0.0, 0.0, 0.0, 0.0], 1, 4, 2)?
+    assert tied.indices[0] == 0 && tied.indices[1] == 1
+    assert near(tied.weights[0], 0.5, 1.0e-7)
+    assert near(tied.weights[1], 0.5, 1.0e-7)
+
+    let single = top_k_route([-5.0, -2.0, -9.0], 1, 3, 1)?
+    assert single.indices[0] == 1
+    assert near(single.weights[0], 1.0, 1.0e-7)
+}
+
+test "top_k_route agrees with an independent ranking reference" {
+    assert routes_match_reference(4, 5, 2)?
+    assert routes_match_reference(3, 6, 6)?
+    assert routes_match_reference(2, 7, 1)?
+    assert routes_match_reference(5, 4, 3)?
+    assert routes_match_reference(1, 9, 4)?
+}
+
+test "top_k_route rejects invalid sizes, shapes and non-finite logits" {
+    let empty: Vec<f32> = []
+    assert route_fails(empty, 0, 1, 1)
+    assert route_fails([1.0], 1, 0, 1)
+    assert route_fails([1.0], 1, 1, 0)
+    assert route_fails([1.0, 2.0], 1, 2, 3)
+    assert route_fails([1.0, 2.0], 1, 3, 1)
+    assert route_fails([1.0], 2, 1, 1)
+    assert route_fails([std.f32.NAN, 1.0], 1, 2, 1)
+    assert route_fails([1.0, std.f32.INFINITY], 1, 2, 1)
+    assert route_fails([1.0, std.f32.NAN], 2, 1, 1)
+    assert route_fails([1.0], MAX_ELEMENTS + 1, 1, 1)
+    assert route_fails([1.0], 2, MAX_ELEMENTS / 2 + 1, 1)
+    assert route_fails([1.0], std.u64.MAX, 2, 1)
+}
+
+test "group_indices builds stable CSR offsets and handles empty experts" {
+    let grouping = group_indices([1, 0, 0, 1, 1, 0], 3, 2, 2)?
+    assert grouping.offsets.len() == 3
+    assert grouping.offsets[0] == 0
+    assert grouping.offsets[1] == 3
+    assert grouping.offsets[2] == 6
+    assert grouping.token_indices.len() == 6
+    assert grouping.slot_indices.len() == 6
+
+    let want_tokens: [u64] = [0, 1, 2, 0, 1, 2]
+    let want_slots: [u64] = [1, 0, 1, 0, 1, 0]
+    for i in 0..6 {
+        assert grouping.token_indices[i] == want_tokens[i]
+        assert grouping.slot_indices[i] == want_slots[i]
+    }
+
+    let sparse = group_indices([0, 0], 2, 3, 1)?
+    assert sparse.offsets[0] == 0 && sparse.offsets[1] == 2
+    assert sparse.offsets[2] == 2 && sparse.offsets[3] == 2
+    assert sparse.token_indices[0] == 0 && sparse.token_indices[1] == 1
+    assert sparse.slot_indices[0] == 0 && sparse.slot_indices[1] == 0
+}
+
+test "group_indices rejects invalid sizes, lengths and expert indices" {
+    assert group_fails([], 0, 2, 1)
+    assert group_fails([], 1, 0, 1)
+    assert group_fails([], 1, 2, 0)
+    assert group_fails([0, 0], 1, 1, 2)
+    assert group_fails([0, 0], 1, 2, 1)
+    assert group_fails([0], 2, 2, 1)
+    assert group_fails([0, 2], 1, 2, 2)
+    assert group_fails([0, 99], 1, 2, 2)
+    assert group_fails([], MAX_ELEMENTS + 1, 1, 1)
+    assert group_fails([], 1, MAX_ELEMENTS + 1, 1)
+    assert group_fails([0], std.u64.MAX, 2, 1)
+}
+
+test "gather_grouped reorders token rows into expert group order" {
+    let grouping = group_indices([1, 0, 1], 3, 2, 1)?
+    let x: [f32] = [10.0, 11.0, 20.0, 21.0, 30.0, 31.0]
+    let got = gather_grouped(x, grouping, 2)?
+    assert got.len() == 6
+    assert got[0] == 20.0 && got[1] == 21.0
+    assert got[2] == 10.0 && got[3] == 11.0
+    assert got[4] == 30.0 && got[5] == 31.0
+}
+
+test "gather_grouped rejects bad dimensions, inputs and malformed groupings" {
+    let grouping = group_indices([1, 0, 0, 1], 2, 2, 2)?
+    let x: [f32] = [1.0, 2.0, 3.0, 4.0]
+    assert gather_fails(x, grouping, 0)
+    assert gather_fails([1.0, 2.0, 3.0], grouping, 2)
+    assert gather_fails([1.0, 2.0, 3.0, 4.0, 5.0], grouping, 2)
+    assert gather_fails([1.0, std.f32.NAN, 3.0, 4.0], grouping, 2)
+    assert gather_fails([1.0, 2.0, std.f32.INFINITY, 4.0], grouping, 2)
+
+    let good_tokens: [u64] = [0, 1, 0, 1]
+    let good_slots: [u64] = [1, 0, 0, 1]
+    assert gather_fails(x, mk_grouping(2, 2, 2, [0, 2], good_tokens, good_slots), 2)
+    assert gather_fails(x, mk_grouping(2, 2, 2, [1, 2, 4], good_tokens, good_slots), 2)
+    assert gather_fails(x, mk_grouping(2, 2, 2, [0, 4, 2], good_tokens, good_slots), 2)
+    assert gather_fails(x, mk_grouping(2, 2, 2, [0, 2, 5], good_tokens, good_slots), 2)
+    assert gather_fails(x, mk_grouping(2, 2, 2, [0, 2, 4], [0, 1, 0], good_slots), 2)
+    assert gather_fails(x, mk_grouping(2, 2, 2, [0, 2, 4], good_tokens, [1, 0, 0]), 2)
+    assert gather_fails(x, mk_grouping(2, 2, 2, [0, 2, 4], [0, 2, 0, 1], good_slots), 2)
+    assert gather_fails(x, mk_grouping(2, 2, 2, [0, 2, 4], good_tokens, [2, 0, 0, 1]), 2)
+    assert gather_fails(x, mk_grouping(2, 2, 2, [0, 2, 4], [0, 0, 0, 1], good_slots), 2)
+    assert gather_fails(x, mk_grouping(0, 2, 2, [0, 0, 0], [], []), 2)
+    assert gather_fails(x, mk_grouping(2, 0, 1, [0], [], []), 2)
+    assert gather_fails(x, mk_grouping(2, 2, 0, [0, 0, 0], [], []), 2)
+    assert gather_fails(x, mk_grouping(2, 1, 2, [0, 4], good_tokens, good_slots), 2)
+}
+
+test "scatter_weighted matches hand-computed weighted aggregation" {
+    let grouping = group_indices([1, 0, 0, 1], 2, 2, 2)?
+    let grouped_outputs: [f32] = [
+        10.0, 20.0,
+        30.0, 40.0,
+        50.0, 60.0,
+        70.0, 80.0,
+    ]
+    let weights: [f32] = [0.75, 0.25, 0.6, 0.4]
+    let got = scatter_weighted(grouped_outputs, grouping, weights, 2)?
+    assert got.len() == 4
+    assert near(got[0], 40.0, 1.0e-6)
+    assert near(got[1], 50.0, 1.0e-6)
+    assert near(got[2], 46.0, 1.0e-6)
+    assert near(got[3], 56.0, 1.0e-6)
+}
+
+test "aggregate adds an optional weighted shared expert" {
+    let grouping = group_indices([1, 0, 0, 1], 2, 2, 2)?
+    let grouped_outputs: [f32] = [
+        10.0, 20.0,
+        30.0, 40.0,
+        50.0, 60.0,
+        70.0, 80.0,
+    ]
+    let weights: [f32] = [0.75, 0.25, 0.6, 0.4]
+    let main = scatter_weighted(grouped_outputs, grouping, weights, 2)?
+
+    let no_shared: Vec<f32> = []
+    let disabled = aggregate(grouped_outputs, grouping, weights, 2, no_shared, 0.0)?
+    for i in 0..main.len() {
+        assert disabled[i] == main[i]
+    }
+
+    let shared: [f32] = [2.0, 4.0, 6.0, 8.0]
+    let zero_weight = aggregate(grouped_outputs, grouping, weights, 2, shared, 0.0)?
+    for i in 0..main.len() {
+        assert near(zero_weight[i], main[i].to_f64(), 1.0e-6)
+    }
+
+    let with_shared = aggregate(grouped_outputs, grouping, weights, 2, shared, 0.5)?
+    assert near(with_shared[0], 41.0, 1.0e-6)
+    assert near(with_shared[1], 52.0, 1.0e-6)
+    assert near(with_shared[2], 49.0, 1.0e-6)
+    assert near(with_shared[3], 60.0, 1.0e-6)
+}
+
+test "end-to-end routing, grouping, gather and scatter match reference" {
+    assert pipeline_matches_reference(3, 4, 2, 3, false)?
+    assert pipeline_matches_reference(4, 5, 3, 2, true)?
+    assert pipeline_matches_reference(2, 2, 2, 1, false)?
+    assert pipeline_matches_reference(1, 3, 1, 4, true)?
+}
+
+test "scatter_weighted rejects bad shapes, weights, inputs and overflow" {
+    let grouping = group_indices([1, 0, 0, 1], 2, 2, 2)?
+    let grouped_outputs: [f32] = [
+        10.0, 20.0,
+        30.0, 40.0,
+        50.0, 60.0,
+        70.0, 80.0,
+    ]
+    let weights: [f32] = [0.75, 0.25, 0.6, 0.4]
+
+    assert scatter_fails(grouped_outputs, grouping, weights, 0)
+    assert scatter_fails(grouped_outputs, grouping, [0.75, 0.25, 0.6], 2)
+    assert scatter_fails(grouped_outputs, grouping, weights, 3)
+    assert scatter_fails([10.0, 20.0], grouping, weights, 2)
+    assert scatter_fails(
+        grouped_outputs,
+        grouping,
+        [-0.1, 0.25, 0.6, 0.4],
+        2,
+    )
+    assert scatter_fails(
+        grouped_outputs,
+        grouping,
+        [std.f32.NAN, 0.25, 0.6, 0.4],
+        2,
+    )
+    assert scatter_fails(
+        grouped_outputs,
+        grouping,
+        [std.f32.INFINITY, 0.25, 0.6, 0.4],
+        2,
+    )
+    assert scatter_fails(
+        [10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, std.f32.NAN],
+        grouping,
+        weights,
+        2,
+    )
+    assert scatter_fails(
+        [10.0, 20.0, 30.0, 40.0, 3.0e38, 60.0, 70.0, 80.0],
+        grouping,
+        [3.0, 0.25, 0.6, 0.4],
+        2,
+    )
+}
+
+test "aggregate rejects invalid shared experts, weights and overflow" {
+    let grouping = group_indices([1, 0, 0, 1], 2, 2, 2)?
+    let grouped_outputs: [f32] = [
+        10.0, 20.0,
+        30.0, 40.0,
+        50.0, 60.0,
+        70.0, 80.0,
+    ]
+    let weights: [f32] = [0.75, 0.25, 0.6, 0.4]
+    let empty: Vec<f32> = []
+    let shared: [f32] = [2.0, 4.0, 6.0, 8.0]
+
+    assert aggregate_fails(grouped_outputs, grouping, weights, 2, empty, -1.0)
+    assert aggregate_fails(grouped_outputs, grouping, weights, 2, empty, std.f32.NAN)
+    assert aggregate_fails(grouped_outputs, grouping, weights, 2, empty, std.f32.INFINITY)
+    assert aggregate_fails(grouped_outputs, grouping, weights, 2, shared, -0.5)
+    assert aggregate_fails(grouped_outputs, grouping, weights, 2, shared, std.f32.NAN)
+    assert aggregate_fails(grouped_outputs, grouping, weights, 2, shared, std.f32.INFINITY)
+    assert aggregate_fails(grouped_outputs, grouping, weights, 2, [2.0, 4.0], 0.5)
+    assert aggregate_fails(
+        grouped_outputs,
+        grouping,
+        weights,
+        2,
+        [2.0, 4.0, 6.0, 8.0, 10.0],
+        0.5,
+    )
+    assert aggregate_fails(
+        grouped_outputs,
+        grouping,
+        weights,
+        2,
+        [2.0, 4.0, std.f32.NAN, 8.0],
+        0.5,
+    )
+    assert aggregate_fails(
+        grouped_outputs,
+        grouping,
+        weights,
+        2,
+        [3.0e38, 0.0, 0.0, 0.0],
+        3.0,
+    )
+    assert aggregate_fails(grouped_outputs, grouping, weights, 0, shared, 0.5)
+}

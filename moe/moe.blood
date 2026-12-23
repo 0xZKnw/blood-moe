@@ -1,0 +1,405 @@
+/// `moe`: dependency-free mixture-of-experts routing and dispatch primitives.
+///
+/// Token tensors are flat, token-major `f32` slices with shape `[tokens][dim]`.
+/// Router logits are `[tokens][experts]`. Routing returns per-token top-k expert
+/// indices and renormalized softmax weights; grouping converts those assignments
+/// into expert-major CSR order, and gather/scatter primitives move token rows
+/// through that order. Combine arithmetic is accumulated in `f64` and narrowed to
+/// finite `f32` results.
+namespace moe
+
+/// Largest number of `f32` elements accepted in any one input or output tensor.
+pub const MAX_ELEMENTS: u64 = 16_777_216
+
+/// Checked failure returned by every fallible primitive in this package.
+pub struct Error {
+    pub message: str,
+}
+
+/// Per-token top-k routing result.
+///
+/// `indices` and `weights` both have length `tokens * top_k` in token-major
+/// `[token][slot]` order. Slots are ordered by descending logit; ties prefer the
+/// smaller expert index, so routing is deterministic. Weights are the stable
+/// softmax over the selected top-k logits only and sum to one per token.
+pub struct Routing {
+    pub indices: Vec<u64>,
+    pub weights: Vec<f32>,
+}
+
+/// Expert-major grouping of `tokens * top_k` routed assignments.
+///
+/// Assignments are stored in CSR order: expert `e` owns positions
+/// `offsets[e] .. offsets[e + 1]` of `token_indices` and `slot_indices`. Within one
+/// expert, assignments stay in ascending `(token, slot)` order. `offsets` has
+/// length `experts + 1` and starts at zero.
+pub struct Grouping {
+    pub tokens: u64,
+    pub experts: u64,
+    pub top_k: u64,
+    pub offsets: Vec<u64>,
+    pub token_indices: Vec<u64>,
+    pub slot_indices: Vec<u64>,
+}
+
+priv fn require_positive(n: u64, what: str) -> () fails { Error } {
+    if n == 0 {
+        fail Error { message: "$what must be greater than zero" }
+    }
+}
+
+priv fn checked_product(a: u64, b: u64, what: str) -> u64 fails { Error } {
+    if a == 0 || b == 0 {
+        return 0
+    }
+    if a > MAX_ELEMENTS / b {
+        fail Error { message: "$what exceeds the tensor element limit or overflows" }
+    }
+    a * b
+}
+
+priv fn checked_product3(a: u64, b: u64, c: u64, what: str) -> u64 fails { Error } {
+    let ab = checked_product(a, b, what)?
+    checked_product(ab, c, what)?
+}
+
+priv fn require_finite(xs: [f32], what: str) -> () fails { Error } {
+    for x in xs {
+        if !x.is_finite() {
+            fail Error { message: "$what contains a non-finite value" }
+        }
+    }
+}
+
+priv fn narrow_finite(value: f64, what: str) -> f32 fails { Error } {
+    let out = value.to_f32()
+    if !out.is_finite() {
+        fail Error { message: "$what produced a non-finite result" }
+    }
+    out
+}
+
+/// Route every token to its `top_k` highest-scoring experts.
+///
+/// `logits` is `[tokens][experts]` and must be finite, with positive `tokens`,
+/// `experts`, and `1 <= top_k <= experts`. Selected logits are softmaxed in `f64`
+/// after subtracting their maximum, then normalized across the selected experts
+/// only. Selection is stable: equal logits prefer smaller expert indices and
+/// output slots are sorted by descending logit.
+pub fn top_k_route(
+    logits: [f32],
+    tokens: u64,
+    experts: u64,
+    top_k: u64,
+) -> Routing fails { Error } {
+    require_positive(tokens, "moe top_k_route tokens")?
+    require_positive(experts, "moe top_k_route experts")?
+    require_positive(top_k, "moe top_k_route top_k")?
+    if top_k > experts {
+        fail Error { message: "moe top_k_route top_k must not exceed experts" }
+    }
+    let logit_count = checked_product(tokens, experts, "moe top_k_route logits shape")?
+    if logits.len() != logit_count {
+        fail Error { message: "moe top_k_route logits length must equal tokens * experts" }
+    }
+    let assignment_count = checked_product(tokens, top_k, "moe top_k_route assignments")?
+    require_finite(logits, "moe top_k_route logits")?
+
+    let indices: Vec<u64> = std.Vec.with_capacity<u64>(assignment_count)
+    let weights: Vec<f32> = std.Vec.with_capacity<f32>(assignment_count)
+    for t in 0..tokens {
+        let base = t * experts
+        let used: Vec<bool> = std.Vec.filled<bool>(experts, false)
+        let selected: Vec<u64> = std.Vec.with_capacity<u64>(top_k)
+        for k in 0..top_k {
+            let best_idx: u64 = 0
+            let best_val: f64 = 0.0
+            let found = false
+            for e in 0..experts {
+                if !used[e] {
+                    let value = logits[base + e].to_f64()
+                    if !found || value > best_val {
+                        found = true
+                        best_val = value
+                        best_idx = e
+                    }
+                }
+            }
+            used[best_idx] = true
+            selected.push(best_idx)
+        }
+
+        let max_logit = logits[base + selected[0]].to_f64()
+        let exp_values: Vec<f64> = std.Vec.with_capacity<f64>(top_k)
+        let denom: f64 = 0.0
+        for k in 0..top_k {
+            let weight = (logits[base + selected[k]].to_f64() - max_logit).exp()
+            exp_values.push(weight)
+            denom = denom + weight
+        }
+        for k in 0..top_k {
+            indices.push(selected[k])
+            weights.push(narrow_finite(exp_values[k] / denom, "moe top_k_route weight")?)
+        }
+    }
+    Routing {
+        indices: indices,
+        weights: weights,
+    }
+}
+
+/// Convert token-major expert assignments into expert-major CSR grouping.
+///
+/// `indices` is `[tokens][top_k]` in token-major `[token][slot]` order, with every
+/// entry in `0 .. experts`. The result orders assignments by expert without
+/// reordering assignments inside an expert. `top_k` must be positive and at most
+/// `experts`.
+pub fn group_indices(
+    indices: [u64],
+    tokens: u64,
+    experts: u64,
+    top_k: u64,
+) -> Grouping fails { Error } {
+    require_positive(tokens, "moe group_indices tokens")?
+    require_positive(experts, "moe group_indices experts")?
+    require_positive(top_k, "moe group_indices top_k")?
+    if top_k > experts {
+        fail Error { message: "moe group_indices top_k must not exceed experts" }
+    }
+    if experts > MAX_ELEMENTS {
+        fail Error { message: "moe group_indices experts exceeds the tensor element limit" }
+    }
+    let assignment_count = checked_product(tokens, top_k, "moe group_indices assignments")?
+    if indices.len() != assignment_count {
+        fail Error { message: "moe group_indices indices length must equal tokens * top_k" }
+    }
+
+    let counts: Vec<u64> = std.Vec.filled<u64>(experts, 0)
+    for i in 0..assignment_count {
+        let expert = indices[i]
+        if expert >= experts {
+            fail Error { message: "moe group_indices expert index is out of range" }
+        }
+        counts[expert] = counts[expert] + 1
+    }
+
+    let offsets: Vec<u64> = std.Vec.with_capacity<u64>(experts + 1)
+    offsets.push(0)
+    let running: u64 = 0
+    for e in 0..experts {
+        running = running + counts[e]
+        offsets.push(running)
+    }
+
+    let cursor: Vec<u64> = std.Vec.with_capacity<u64>(experts)
+    for e in 0..experts {
+        cursor.push(offsets[e])
+    }
+    let token_indices: Vec<u64> = std.Vec.filled<u64>(assignment_count, 0)
+    let slot_indices: Vec<u64> = std.Vec.filled<u64>(assignment_count, 0)
+    for t in 0..tokens {
+        for k in 0..top_k {
+            let expert = indices[t * top_k + k]
+            let pos = cursor[expert]
+            token_indices[pos] = t
+            slot_indices[pos] = k
+            cursor[expert] = pos + 1
+        }
+    }
+    Grouping {
+        tokens: tokens,
+        experts: experts,
+        top_k: top_k,
+        offsets: offsets,
+        token_indices: token_indices,
+        slot_indices: slot_indices,
+    }
+}
+
+priv fn validate_grouping(g: Grouping) -> () fails { Error } {
+    require_positive(g.tokens, "moe grouping tokens")?
+    require_positive(g.experts, "moe grouping experts")?
+    require_positive(g.top_k, "moe grouping top_k")?
+    if g.top_k > g.experts {
+        fail Error { message: "moe grouping top_k must not exceed experts" }
+    }
+    if g.experts > MAX_ELEMENTS {
+        fail Error { message: "moe grouping experts exceeds the tensor element limit" }
+    }
+    let assignment_count = checked_product(g.tokens, g.top_k, "moe grouping assignments")?
+    if g.offsets.len() != g.experts + 1 {
+        fail Error { message: "moe grouping offsets length must equal experts + 1" }
+    }
+    if g.token_indices.len() != assignment_count {
+        fail Error { message: "moe grouping token_indices length is inconsistent" }
+    }
+    if g.slot_indices.len() != assignment_count {
+        fail Error { message: "moe grouping slot_indices length is inconsistent" }
+    }
+    if g.offsets[0] != 0 {
+        fail Error { message: "moe grouping offsets must start at zero" }
+    }
+    for e in 0..g.experts {
+        if g.offsets[e + 1] < g.offsets[e] {
+            fail Error { message: "moe grouping offsets must be non-decreasing" }
+        }
+    }
+    if g.offsets[g.experts] != assignment_count {
+        fail Error { message: "moe grouping offsets must end at tokens * top_k" }
+    }
+
+    let seen: Vec<bool> = std.Vec.filled<bool>(assignment_count, false)
+    for p in 0..assignment_count {
+        let token = g.token_indices[p]
+        let slot = g.slot_indices[p]
+        if token >= g.tokens {
+            fail Error { message: "moe grouping token index is out of range" }
+        }
+        if slot >= g.top_k {
+            fail Error { message: "moe grouping slot index is out of range" }
+        }
+        let pair = token * g.top_k + slot
+        if seen[pair] {
+            fail Error { message: "moe grouping contains a duplicate token/slot assignment" }
+        }
+        seen[pair] = true
+    }
+}
+
+/// Gather token rows in expert-grouped order for an expert implementation.
+///
+/// `x` is `[tokens][dim]`. The result has shape `[tokens * top_k][dim]`: position
+/// `p` holds the row of token `grouping.token_indices[p]`, which belongs to the
+/// expert owning CSR slice `p`. Offsets in `grouping.offsets` delimit each
+/// expert's rows. All values in `x` must be finite.
+pub fn gather_grouped(x: [f32], grouping: Grouping, dim: u64) -> Vec<f32> fails { Error } {
+    require_positive(dim, "moe gather_grouped dim")?
+    validate_grouping(grouping)?
+    let input_count = checked_product(grouping.tokens, dim, "moe gather_grouped input shape")?
+    if x.len() != input_count {
+        fail Error { message: "moe gather_grouped x length must equal tokens * dim" }
+    }
+    let out_count = checked_product3(
+        grouping.tokens,
+        grouping.top_k,
+        dim,
+        "moe gather_grouped output shape",
+    )?
+    require_finite(x, "moe gather_grouped x")?
+
+    let assignments = grouping.tokens * grouping.top_k
+    let out: Vec<f32> = std.Vec.with_capacity<f32>(out_count)
+    for p in 0..assignments {
+        let token = grouping.token_indices[p]
+        let base = token * dim
+        for d in 0..dim {
+            out.push(x[base + d])
+        }
+    }
+    out
+}
+
+priv fn accumulate_weighted(
+    grouped_outputs: [f32],
+    grouping: Grouping,
+    weights: [f32],
+    dim: u64,
+) -> Vec<f64> fails { Error } {
+    require_positive(dim, "moe scatter dim")?
+    validate_grouping(grouping)?
+    let assignments = grouping.tokens * grouping.top_k
+    if weights.len() != assignments {
+        fail Error { message: "moe scatter weights length must equal tokens * top_k" }
+    }
+    let output_count = checked_product3(
+        grouping.tokens,
+        grouping.top_k,
+        dim,
+        "moe scatter grouped output shape",
+    )?
+    if grouped_outputs.len() != output_count {
+        fail Error { message: "moe scatter grouped_outputs length must equal tokens * top_k * dim" }
+    }
+    require_finite(weights, "moe scatter weights")?
+    for i in 0..assignments {
+        if weights[i] < 0.0 {
+            fail Error { message: "moe scatter weights must be non-negative" }
+        }
+    }
+    require_finite(grouped_outputs, "moe scatter grouped_outputs")?
+
+    let token_count = checked_product(grouping.tokens, dim, "moe scatter output shape")?
+    let acc: Vec<f64> = std.Vec.filled<f64>(token_count, 0.0)
+    for p in 0..assignments {
+        let token = grouping.token_indices[p]
+        let slot = grouping.slot_indices[p]
+        let weight = weights[token * grouping.top_k + slot].to_f64()
+        let src = p * dim
+        let dst = token * dim
+        for d in 0..dim {
+            acc[dst + d] = acc[dst + d] + weight * grouped_outputs[src + d].to_f64()
+        }
+    }
+    acc
+}
+
+/// Scatter expert outputs back to tokens with routing weights.
+///
+/// `grouped_outputs` is `[tokens * top_k][dim]` in the same expert-grouped order
+/// produced by [`gather_grouped`] and consumed by an expert. `weights` is
+/// `[tokens * top_k]` in token-major `[token][slot]` order (for example
+/// [`Routing.weights`]). Each output row is the weighted sum of the token's
+/// assignments, in `f64`, narrowed to finite `f32`. Weights must be finite and
+/// non-negative; no normalization is performed here.
+pub fn scatter_weighted(
+    grouped_outputs: [f32],
+    grouping: Grouping,
+    weights: [f32],
+    dim: u64,
+) -> Vec<f32> fails { Error } {
+    let acc = accumulate_weighted(grouped_outputs, grouping, weights, dim)?
+    let out: Vec<f32> = std.Vec.with_capacity<f32>(acc.len())
+    for i in 0..acc.len() {
+        out.push(narrow_finite(acc[i], "moe scatter_weighted")?)
+    }
+    out
+}
+
+/// Scatter weighted expert outputs and optionally add a shared expert.
+///
+/// Behaves like [`scatter_weighted`] for the routed experts. `shared` is either
+/// empty (shared expert disabled) or `[tokens][dim]` with finite values, in which
+/// case `shared_weight * shared` is added to every token output. `shared_weight`
+/// must be finite and non-negative even when `shared` is empty. `dim` must be
+/// positive.
+pub fn aggregate(
+    grouped_outputs: [f32],
+    grouping: Grouping,
+    weights: [f32],
+    dim: u64,
+    shared: [f32],
+    shared_weight: f32,
+) -> Vec<f32> fails { Error } {
+    require_positive(dim, "moe aggregate dim")?
+    if !shared_weight.is_finite() || shared_weight < 0.0 {
+        fail Error { message: "moe aggregate shared_weight must be finite and non-negative" }
+    }
+    let acc = accumulate_weighted(grouped_outputs, grouping, weights, dim)?
+    if shared.len() > 0 {
+        let token_count = checked_product(grouping.tokens, dim, "moe aggregate shared shape")?
+        if shared.len() != token_count {
+            fail Error { message: "moe aggregate shared length must be tokens * dim" }
+        }
+        require_finite(shared, "moe aggregate shared")?
+        let weight = shared_weight.to_f64()
+        for i in 0..acc.len() {
+            acc[i] = acc[i] + weight * shared[i].to_f64()
+        }
+    }
+
+    let out: Vec<f32> = std.Vec.with_capacity<f32>(acc.len())
+    for i in 0..acc.len() {
+        out.push(narrow_finite(acc[i], "moe aggregate")?)
+    }
+    out
+}
